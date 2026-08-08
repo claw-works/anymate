@@ -60,7 +60,13 @@ internal/tools/   # 工具注册表：server-side / client-side 分流逻辑
 docs/             # 设计文档
 ```
 
+## 已实现
+
+- **OpenAI Chat Completions 兼容层**（`/v1/chat/completions`）：走 pi engine，
+  支持流式/非流式响应和 `tool_calls`。已知限制：pi CLI 目前无法"声明工具但
+  不执行"，client 自定义 tools 暂时无法透传，计划在后续版本解决。
+
 ## 状态
 
-项目刚创建，骨架阶段。当前开发容器无 Go 工具链，`go.mod` 为手写占位，
-需要在有 Go 1.25 环境的机器上跑 `go mod tidy`。
+项目骨架 + 首个功能落地阶段。核心架构（Engine 接口、多端 WS 协议、
+agentmate 集成方式）已确立，持续实现中。
