@@ -1,3 +1,3 @@
 module github.com/claw-works/anymate
 
-go 1.25
+go 1.26.3
