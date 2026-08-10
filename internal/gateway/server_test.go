@@ -112,8 +112,8 @@ func writeUserMessage(t *testing.T, ctx context.Context, conn *websocket.Conn, c
 // --- 1. 创建会话成功返回 id ---
 
 func TestGateway_CreateSession_ReturnsID(t *testing.T) {
-	gw := New(func() LoopRunner {
-		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil)
+	gw := New(func(sessionID string) LoopRunner {
+		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil, sessionID, nil)
 	})
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
@@ -165,7 +165,7 @@ func TestGateway_WSUserMessage_ReceivesLoopEventFrames(t *testing.T) {
 	}
 	loop := agentloop.New(eng, nil, agentloop.DefaultMaxTurns)
 
-	gw := New(func() LoopRunner { return newWSLoopRunner(loop, "", nil) })
+	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
 
@@ -208,7 +208,7 @@ func TestGateway_WSUserMessage_ForwardsToolCallFrames(t *testing.T) {
 	}
 	loop := agentloop.New(eng, nil, agentloop.DefaultMaxTurns) // nil 工具执行器 -> Execute 报错，走 tool error 分支
 
-	gw := New(func() LoopRunner { return newWSLoopRunner(loop, "", nil) })
+	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
 
@@ -248,7 +248,7 @@ func TestGateway_WSUserMessage_ForwardsToolCallFrames(t *testing.T) {
 func TestGateway_CancelFrame_CancelsLoop(t *testing.T) {
 	loop := agentloop.New(blockingEngine{}, nil, agentloop.DefaultMaxTurns)
 
-	gw := New(func() LoopRunner { return newWSLoopRunner(loop, "", nil) })
+	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
 
@@ -292,7 +292,7 @@ func TestGateway_CancelFrame_CancelsLoop(t *testing.T) {
 func TestGateway_ConnectionClose_CancelsLoop(t *testing.T) {
 	loop := agentloop.New(blockingEngine{}, nil, agentloop.DefaultMaxTurns)
 
-	gw := New(func() LoopRunner { return newWSLoopRunner(loop, "", nil) })
+	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
 

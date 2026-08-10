@@ -17,11 +17,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
+	"time"
 
 	"nhooyr.io/websocket"
 
 	"github.com/claw-works/anymate/internal/agentloop"
+	"github.com/claw-works/anymate/internal/agentmate"
 	"github.com/claw-works/anymate/internal/engine"
 )
 
@@ -308,17 +311,22 @@ func (s *memAgentSession) setTools(tools []engine.ToolDef) {
 // 结构体同名的 agentloop.Session 是不同的接口，注意区分），生命周期与该
 // session 的历史一致。
 type wsLoopRunner struct {
-	loop    *agentloop.Loop
-	session *memAgentSession
+	loop      *agentloop.Loop
+	session   *memAgentSession
+	sessionID string          // 用于 agentmate context pack / memory event 的 scope_key，不参与 WS 协议
+	agentmate *agentmate.Client // nil 表示未配置，PackContext/RecordSessionEvent 相关逻辑全部跳过
 
-	mu   sync.Mutex
-	conn *safeConn // 当前绑定的连接；无连接（尚未 dial 或已断开）时为 nil
+	mu           sync.Mutex
+	conn         *safeConn // 当前绑定的连接；无连接（尚未 dial 或已断开）时为 nil
+	contextPacked bool     // 是否已经为本 session 注入过一次 agentmate context pack
 }
 
-func newWSLoopRunner(loop *agentloop.Loop, model string, tools []engine.ToolDef) *wsLoopRunner {
+func newWSLoopRunner(loop *agentloop.Loop, model string, tools []engine.ToolDef, sessionID string, am *agentmate.Client) *wsLoopRunner {
 	return &wsLoopRunner{
-		loop:    loop,
-		session: newMemAgentSession(model, tools),
+		loop:      loop,
+		session:   newMemAgentSession(model, tools),
+		sessionID: sessionID,
+		agentmate: am,
 	}
 }
 
@@ -329,8 +337,12 @@ func newWSLoopRunner(loop *agentloop.Loop, model string, tools []engine.ToolDef)
 // 返回类型是包内的 *wsLoopRunner，但对外只暴露 LoopRunner 接口，实现细节
 // （bindConn/setTools 等可选能力）仍然通过 server.go 里的接口断言处理，
 // 不需要 main.go 关心。
-func NewWSLoopRunner(loop *agentloop.Loop, model string, tools []engine.ToolDef) LoopRunner {
-	return newWSLoopRunner(loop, model, tools)
+//
+// am 为 nil 表示 agentmate 未配置（比如本地开发没设
+// AGENTMATE_URL/AGENTMATE_API_KEY）——context pack 注入和 memory 事件写回
+// 都会被跳过，不影响 loop 本身的运行，不当作错误。
+func NewWSLoopRunner(loop *agentloop.Loop, model string, tools []engine.ToolDef, sessionID string, am *agentmate.Client) LoopRunner {
+	return newWSLoopRunner(loop, model, tools, sessionID, am)
 }
 
 // bindConn 把当前连接绑定进来，供 Run 内部写帧；解绑时传 nil。调用方
@@ -360,8 +372,14 @@ func (r *wsLoopRunner) writeFrame(ctx context.Context, f serverFrame) error {
 // 事件编码写 WS 连接，onEvent 只是为了满足接口签名而存在的参数。调用方如果
 // 传了非 nil onEvent 也不会被静默丢弃预期结果——因为 Gateway 当前的
 // serveSession 调用点本身就不传 onEvent 相关逻辑（见 server.go 改动）。
+//
+// agentmate 集成（context pack 注入 + memory 事件写回）都在这一层做，不
+// 下沉进 agentloop.Loop——Loop 的既定原则是"只依赖 engine.Engine 和
+// ToolExecutor，不感知外部服务"，agentmate 是 gateway 层的适配细节。
 func (r *wsLoopRunner) Run(ctx context.Context, userInput string, onEvent func(engine.EngineEvent)) error {
 	_ = onEvent // 接口要求的参数，本实现不使用，见方法文档。
+
+	r.maybeInjectContextPack(ctx, userInput)
 
 	r.session.Append(engine.Message{Role: engine.RoleUser, Content: userInput})
 
@@ -382,6 +400,7 @@ func (r *wsLoopRunner) Run(ctx context.Context, userInput string, onEvent func(e
 			frame = toolCallEndFrame(ev.ToolCallID, ev.ToolCallName, ev.ToolResult, ev.ToolIsError)
 		case agentloop.EventTurnEnd:
 			frame = turnEndFrame(ev.FinalContent)
+			r.recordTurnCompleted(ctx, userInput, ev.FinalContent)
 		case agentloop.EventError:
 			frame = errorFrame(errCodeEngine, ev.Err.Error())
 		default:
@@ -410,4 +429,65 @@ func (r *wsLoopRunner) Run(ctx context.Context, userInput string, onEvent func(e
 	}
 	_ = r.writeFrame(ctx, errorFrame(code, err.Error()))
 	return err
+}
+
+// maybeInjectContextPack 在本 session 的第一条 user_message 之前，向
+// agentmate 请求一份聚合上下文（memory/skill/knowledge 三层），作为一条
+// RoleSystem 消息插到历史最前面。只做一次——多轮对话复用同一份注入，不在
+// 每条消息上都重新 pack（那样既浪费也会让"上下文"随对话推进漂移，模型看到
+// 的注入信息应该是这个 session 开始时的一次性快照）。
+//
+// agentmate 未配置或请求失败：跳过，不阻塞、不报错——对话继续正常进行，
+// 只是少一份背景记忆，这符合"部分能力好于完全不可用"的降级原则，符合
+// README 里"agentmate 是共享服务，不做特殊耦合"的既定设计。失败原因写日志
+// 供排查，不下发给 client（client 不该因为一个可选增强功能失败而看到错误
+// 帧）。
+func (r *wsLoopRunner) maybeInjectContextPack(ctx context.Context, firstUserInput string) {
+	if r.agentmate == nil {
+		return
+	}
+
+	r.mu.Lock()
+	already := r.contextPacked
+	r.contextPacked = true
+	r.mu.Unlock()
+	if already {
+		return
+	}
+
+	rendered, err := r.agentmate.PackContext(ctx, firstUserInput, r.sessionID)
+	if err != nil {
+		log.Printf("gateway: agentmate context pack failed for session %s: %v", r.sessionID, err)
+		return
+	}
+	if rendered == "" {
+		return
+	}
+	r.session.Append(engine.Message{Role: engine.RoleSystem, Content: rendered})
+}
+
+// recordTurnCompleted 在一轮对话正常结束（EventTurnEnd）后，异步向
+// agentmate 记一条 memory 事件。异步是因为这不是对话本身的一部分——client
+// 已经拿到 turn_end 帧，不应该被一个可选的记忆写回拖慢；ctx 取消/连接关闭
+// 后事件写入也理应继续尝试（用 context.Background() 派生超时，不复用会话
+// ctx），避免"用户刚看到回复就关掉页面"导致这一轮的记忆静默丢失。
+//
+// 只落 event 不落 entry，理由见 agentmate.Client.RecordSessionEvent 文档。
+func (r *wsLoopRunner) recordTurnCompleted(_ context.Context, userInput, finalContent string) {
+	if r.agentmate == nil {
+		return
+	}
+	sessionID := r.sessionID
+	am := r.agentmate
+	go func() {
+		writeCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		payload := map[string]any{
+			"user_input":    userInput,
+			"final_content": finalContent,
+		}
+		if err := am.RecordSessionEvent(writeCtx, sessionID, payload); err != nil {
+			log.Printf("gateway: agentmate record session event failed for session %s: %v", sessionID, err)
+		}
+	}()
 }

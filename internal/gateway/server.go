@@ -35,8 +35,12 @@ type LoopRunner interface {
 }
 
 // LoopFactory 为每个新 session 构造一个独立的 LoopRunner 实例（session 之间
-// 不共享对话历史）。
-type LoopFactory func() LoopRunner
+// 不共享对话历史）。sessionID 是 handleCreateSession 生成的 session 标识，
+// 在 loop 构造时就传入而不是事后设置——agentmate 集成（context pack 注入 /
+// memory 事件写回，见 protocol.go 的 wsLoopRunner）需要一个稳定的
+// scope_key，构造时确定比允许后续变更更简单，也没有任何调用方需要"先造
+// runner 再换 session id"这种用法。
+type LoopFactory func(sessionID string) LoopRunner
 
 // Session 是一个会话的服务端状态：对应一个 LoopRunner 实例 + 当前连接的
 // 取消函数（无连接时为 nil）。
@@ -116,7 +120,7 @@ func (g *Gateway) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := newSessionID()
-	sess := &Session{ID: id, loop: g.newLoop()}
+	sess := &Session{ID: id, loop: g.newLoop(id)}
 
 	g.mu.Lock()
 	g.sessions[id] = sess
