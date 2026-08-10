@@ -1,5 +1,5 @@
 // Package gateway 是 OpenAI Chat Completions 协议兼容层：把
-// POST /v1/chat/completions 的请求体解析、转发给 engine.Engine，再把
+// POST /api/openai/chat/completions 的请求体解析、转发给 engine.Engine，再把
 // engine.EngineEvent 编码回 OpenAI 的非流式/SSE 流式响应格式。
 package gateway
 

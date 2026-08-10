@@ -10,8 +10,8 @@ import (
 	"github.com/claw-works/anymate/internal/engine"
 )
 
-// Handler 实现 POST /v1/chat/completions，把请求转给 Engine，按 stream 字段
-// 编码成非流式 JSON 或 SSE 流式响应。
+// Handler 实现 POST /api/openai/chat/completions，把请求转给 Engine，按
+// stream 字段编码成非流式 JSON 或 SSE 流式响应。
 type Handler struct {
 	Engine engine.Engine
 }
