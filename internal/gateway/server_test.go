@@ -1,8 +1,13 @@
+// --- 追加测试：review 发现的四个问题（session 泄漏 / 重连互斥 /
+// graceful shutdown / 认证）里，前两个和认证在 gateway 包内可测；graceful
+// shutdown 是 main.go 里 os/signal + srv.Shutdown 的组装逻辑，不适合单测
+// 覆盖（需要真实进程信号），已通过手工验证。
 package gateway
 
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
@@ -115,7 +120,7 @@ func TestGateway_CreateSession_ReturnsID(t *testing.T) {
 	gw := New(func(sessionID string) LoopRunner {
 		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil, sessionID, nil)
 	})
-	srv := httptest.NewServer(gw.Mux("", nil))
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
 	defer srv.Close()
 
 	resp, err := srv.Client().Post(srv.URL+"/api/sessions", "application/json", nil)
@@ -166,7 +171,7 @@ func TestGateway_WSUserMessage_ReceivesLoopEventFrames(t *testing.T) {
 	loop := agentloop.New(eng, nil, agentloop.DefaultMaxTurns)
 
 	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
-	srv := httptest.NewServer(gw.Mux("", nil))
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
 	defer srv.Close()
 
 	conn, _ := dialSession(t, srv)
@@ -209,7 +214,7 @@ func TestGateway_WSUserMessage_ForwardsToolCallFrames(t *testing.T) {
 	loop := agentloop.New(eng, nil, agentloop.DefaultMaxTurns) // nil 工具执行器 -> Execute 报错，走 tool error 分支
 
 	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
-	srv := httptest.NewServer(gw.Mux("", nil))
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
 	defer srv.Close()
 
 	conn, _ := dialSession(t, srv)
@@ -249,7 +254,7 @@ func TestGateway_CancelFrame_CancelsLoop(t *testing.T) {
 	loop := agentloop.New(blockingEngine{}, nil, agentloop.DefaultMaxTurns)
 
 	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
-	srv := httptest.NewServer(gw.Mux("", nil))
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
 	defer srv.Close()
 
 	conn, _ := dialSession(t, srv)
@@ -293,7 +298,7 @@ func TestGateway_ConnectionClose_CancelsLoop(t *testing.T) {
 	loop := agentloop.New(blockingEngine{}, nil, agentloop.DefaultMaxTurns)
 
 	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
-	srv := httptest.NewServer(gw.Mux("", nil))
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
 	defer srv.Close()
 
 	conn, sessID := dialSession(t, srv)
@@ -318,15 +323,31 @@ func TestGateway_ConnectionClose_CancelsLoop(t *testing.T) {
 // waitForSessionCancelled 通过对同一个 session 发起新连接、跑一次能立刻
 // 结束的 user_message，验证之前的连接确实已经清理干净（服务端没有卡在旧
 // goroutine 上导致新连接的读写被拖慢/hang）。
+//
+// 服务端把 Session.connected 置回 false 是在 handleStream 的 defer 里，
+// 发生在网络层面的关闭事件传导到服务端 conn.Read 报错返回之后——客户端
+// conn.Close() 调用返回并不保证服务端已经跑完这段 defer（关闭是异步的，
+// 服务端可能还在处理 TCP FIN 的路上）。新增的连接互斥保护（同一 session
+// 只允许一条活跃连接）让这个时序缝隙第一次变得可观测：过早重连会先撞到
+// 409。用短暂重试吸收这个正常的异步收尾窗口，不是在放宽正确性断言。
 func waitForSessionCancelled(t *testing.T, srv *httptest.Server, sessID string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	wsURL := "ws" + srv.URL[len("http"):] + "/api/sessions/" + sessID + "/stream"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	if err != nil {
-		t.Fatalf("re-dial same session: %v", err)
+	var conn *websocket.Conn
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var err error
+		conn, _, err = websocket.Dial(ctx, wsURL, nil)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("re-dial same session: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "")
 
@@ -340,5 +361,208 @@ func waitForSessionCancelled(t *testing.T, srv *httptest.Server, sessID string) 
 	f := readFrame(t, ctx, conn)
 	if f["type"] != "cancelled" {
 		t.Fatalf("expected cancelled frame, got %+v", f)
+	}
+}
+
+// --- 4. 同一 session 的第二条并发连接被拒绝（409），不覆盖第一条连接的
+// cancel 引用（review 问题：重连覆盖 cancel 导致 goroutine 泄漏/状态不
+// 一致）。断开第一条连接后可以正常重连（同 waitForSessionCancelled 里
+// 已验证的行为），本测试只覆盖"第一条连接还活着时"这一分支。 ---
+
+func TestGateway_SecondConcurrentConnection_Rejected(t *testing.T) {
+	loop := agentloop.New(blockingEngine{}, nil, agentloop.DefaultMaxTurns)
+
+	gw := New(func(sessionID string) LoopRunner { return newWSLoopRunner(loop, "", nil, sessionID, nil) })
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
+	defer srv.Close()
+
+	conn1, sessID := dialSession(t, srv)
+	defer conn1.Close(websocket.StatusNormalClosure, "")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + srv.URL[len("http"):] + "/api/sessions/" + sessID + "/stream"
+	_, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err == nil {
+		t.Fatal("expected second concurrent dial to the same session to fail, got success")
+	}
+	if resp == nil || resp.StatusCode != 409 {
+		status := -1
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("expected 409 for concurrent connection, got status %d (err=%v)", status, err)
+	}
+
+	// 第一条连接仍然完全可用——被拒绝的第二条连接没有破坏它的状态。
+	writeUserMessage(t, ctx, conn1, "still alive")
+	cancelFrame, _ := json.Marshal(map[string]string{"type": frameCancel})
+	if err := conn1.Write(ctx, websocket.MessageText, cancelFrame); err != nil {
+		t.Fatalf("ws write cancel frame on first conn: %v", err)
+	}
+	f := readFrame(t, ctx, conn1)
+	if f["type"] != "cancelled" {
+		t.Fatalf("expected cancelled frame on first (still-active) connection, got %+v", f)
+	}
+}
+
+// --- 5. DELETE /api/sessions/{id}：有活跃连接时拒绝（409），断开后允许，
+// 删除后 session 不再存在（404）。---
+
+func TestGateway_DeleteSession(t *testing.T) {
+	gw := New(func(sessionID string) LoopRunner {
+		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil, sessionID, nil)
+	})
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
+	defer srv.Close()
+
+	sessID := createSession(t, srv)
+
+	// 有活跃连接时拒绝。直接对已知的 sessID 建连（不能用 dialSession——
+	// 它会额外创建一个新 session，不是我们要测的这一个）。
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer dialCancel()
+	wsURL := "ws" + srv.URL[len("http"):] + "/api/sessions/" + sessID + "/stream"
+	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial session %s: %v", sessID, err)
+	}
+
+	// dial 完成只代表客户端侧握手成功返回；服务端 handleStream 把
+	// sess.connected 置 true 是在 websocket.Accept 成功之后紧接着做的，
+	// 与客户端 Dial() 调用返回之间存在微小的异步窗口（HTTP handler
+	// goroutine 的调度不保证严格同步于客户端看到 101 响应的那一刻）。
+	// 用短暂重试等这个状态落定，不是放宽断言。
+	var resp *http.Response
+	deadline := time.Now().Add(1 * time.Second)
+	for {
+		req, err := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sessID, nil)
+		if err != nil {
+			t.Fatalf("build delete request: %v", err)
+		}
+		var doErr error
+		resp, doErr = srv.Client().Do(req)
+		if doErr != nil {
+			t.Fatalf("delete session (connected): %v", doErr)
+		}
+		if resp.StatusCode == http.StatusConflict {
+			resp.Body.Close()
+			break
+		}
+		resp.Body.Close()
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 409 deleting a session with an active connection, got %d", resp.StatusCode)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	conn.Close(websocket.StatusNormalClosure, "")
+
+	// 断开后允许删除；短暂重试吸收异步收尾窗口（同
+	// waitForSessionCancelled 里记录的时序缝隙）。
+	deleteDeadline := time.Now().Add(2 * time.Second)
+	for {
+		req, err := http.NewRequest(http.MethodDelete, srv.URL+"/api/sessions/"+sessID, nil)
+		if err != nil {
+			t.Fatalf("build delete request: %v", err)
+		}
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("delete session: %v", err)
+		}
+		status := resp.StatusCode
+		resp.Body.Close()
+		if status == http.StatusNoContent {
+			break
+		}
+		if time.Now().After(deleteDeadline) {
+			t.Fatalf("expected 204 deleting a disconnected session, got %d", status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 已删除的 session 后续访问返回 404。
+	notFoundResp, err := srv.Client().Get(srv.URL + "/api/sessions/" + sessID + "/stream")
+	if err != nil {
+		t.Fatalf("get deleted session stream: %v", err)
+	}
+	defer notFoundResp.Body.Close()
+	if notFoundResp.StatusCode != 404 {
+		t.Fatalf("expected 404 for deleted session, got %d", notFoundResp.StatusCode)
+	}
+}
+
+// --- 6. 空闲 TTL 到期后 session 自动从注册表移除（review 问题：session
+// 曾永不清理）。用极短的测试专用 idleTTL，不等真实的 sessionIdleTTL。 ---
+
+func TestGateway_IdleSessionExpiresAfterTTL(t *testing.T) {
+	gw := New(func(sessionID string) LoopRunner {
+		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil, sessionID, nil)
+	})
+	gw.idleTTL = 50 * time.Millisecond
+	srv := httptest.NewServer(gw.Mux("", nil, ""))
+	defer srv.Close()
+
+	conn, sessID := dialSession(t, srv)
+	conn.Close(websocket.StatusNormalClosure, "")
+
+	// 等 TTL 到期 + 余量，只探测一次——反复用普通 HTTP GET 探测这个
+	// WS-only 端点会自己触发 websocket.Accept 失败，进而把刚启动的
+	// idleTimer 停掉又重启（见 handleStream 握手失败分支），变成自我
+	// 干扰的轮询。一次性等待足够时间后只探测一次，不构造这种循环。
+	time.Sleep(gw.idleTTL + 200*time.Millisecond)
+
+	resp, err := srv.Client().Get(srv.URL + "/api/sessions/" + sessID + "/stream")
+	if err != nil {
+		t.Fatalf("get session stream after TTL: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("expected session to expire and return 404 after TTL, got %d", resp.StatusCode)
+	}
+}
+
+// --- 7. authToken 非空时，/api/ 路由要求正确的 Bearer token；缺失/错误
+// 均返回 401；静态资源不受影响。 ---
+
+func TestGateway_RequireBearerToken(t *testing.T) {
+	gw := New(func(sessionID string) LoopRunner {
+		return newWSLoopRunner(agentloop.New(&mockEngine{}, nil, agentloop.DefaultMaxTurns), "", nil, sessionID, nil)
+	})
+	srv := httptest.NewServer(gw.Mux("", nil, "secret-token"))
+	defer srv.Close()
+
+	// 无 Authorization header -> 401
+	resp, err := srv.Client().Post(srv.URL+"/api/sessions", "application/json", nil)
+	if err != nil {
+		t.Fatalf("create session without token: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Authorization header, got %d", resp.StatusCode)
+	}
+
+	// 错误的 token -> 401
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("create session with wrong token: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", resp.StatusCode)
+	}
+
+	// 正确的 token -> 201
+	req, _ = http.NewRequest(http.MethodPost, srv.URL+"/api/sessions", nil)
+	req.Header.Set("Authorization", "Bearer secret-token")
+	resp, err = srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("create session with correct token: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 with correct token, got %d", resp.StatusCode)
 	}
 }
