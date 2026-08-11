@@ -20,7 +20,7 @@ func (stubLoop) Run(ctx context.Context, userInput string, onEvent func(engine.E
 }
 
 func TestGateway_CreateSessionAndStream_Smoke(t *testing.T) {
-	gw := New(func() LoopRunner { return stubLoop{} })
+	gw := New(func(sessionID string) LoopRunner { return stubLoop{} })
 	srv := httptest.NewServer(gw.Mux("", nil))
 	defer srv.Close()
 

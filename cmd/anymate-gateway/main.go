@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/claw-works/anymate/internal/agentloop"
+	"github.com/claw-works/anymate/internal/agentmate"
 	"github.com/claw-works/anymate/internal/engine"
 	"github.com/claw-works/anymate/internal/engine/pi"
 	"github.com/claw-works/anymate/internal/gateway"
@@ -39,10 +40,20 @@ func main() {
 
 	addr := "127.0.0.1:" + *port
 
+	// agentmate 是可选依赖：AGENTMATE_URL/AGENTMATE_API_KEY 未配置时
+	// agentmate.New 返回 nil，wsLoopRunner 据此跳过 context pack 注入和
+	// memory 事件写回——本地开发/测试不需要一个真实的 agentmate 实例才能
+	// 跑起来。配置来源固定走 env（不加 flag）：这是部署期凭证，不是每次
+	// 启动都可能变的运行参数。
+	amClient := agentmate.New(os.Getenv("AGENTMATE_URL"), os.Getenv("AGENTMATE_API_KEY"))
+	if amClient == nil {
+		log.Printf("anymate-gateway: AGENTMATE_URL/AGENTMATE_API_KEY not set, agentmate integration disabled")
+	}
+
 	eng := pi.New()
-	newLoop := func() gateway.LoopRunner {
+	newLoop := func(sessionID string) gateway.LoopRunner {
 		loop := agentloop.New(eng, nil, agentloop.DefaultMaxTurns)
-		return gateway.NewWSLoopRunner(loop, *model, nil)
+		return gateway.NewWSLoopRunner(loop, *model, nil, sessionID, amClient)
 	}
 
 	gw := gateway.New(newLoop)
