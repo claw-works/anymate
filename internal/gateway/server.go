@@ -11,16 +11,28 @@ package gateway
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
+	"time"
 
 	"nhooyr.io/websocket"
 
 	"github.com/claw-works/anymate/internal/engine"
 )
+
+// sessionIdleTTL 是一个 session 在“没有活跃 WS 连接”状态下，服务端愿意
+// 保留其历史/状态的最长时间——超时后从 g.sessions 中移除，释放内存
+// （review 发现的问题：session 曾永不清理，长期运行会无限增长）。计时器
+// 只在“连接断开的那一刻”启动，只要连接还挂着就不会触发；重新连接
+// （handleStream 命中已存在的 session）会停掉计时器，回到“有活跃连接”
+// 状态。30 分钟是给用户短暂断网重连留够余量，同时避免真正废弃的 session
+// 无限期占用内存。
+const sessionIdleTTL = 30 * time.Minute
 
 // LoopRunner 是 Gateway 依赖的最小 agent loop 接口，解耦对
 // internal/agentloop 具体实现的编译期依赖（该包由另一个任务落地）。
@@ -43,13 +55,15 @@ type LoopRunner interface {
 type LoopFactory func(sessionID string) LoopRunner
 
 // Session 是一个会话的服务端状态：对应一个 LoopRunner 实例 + 当前连接的
-// 取消函数（无连接时为 nil）。
+// 取消函数（无连接时为 nil）+ 空闲过期计时器（无活跃连接时为非 nil）。
 type Session struct {
 	ID   string
 	loop LoopRunner
 
-	mu     sync.Mutex
-	cancel context.CancelFunc // 当前 WS 连接绑定的 ctx cancel，用于连接关闭/cancel 帧联动 loop
+	mu        sync.Mutex
+	cancel    context.CancelFunc // 当前 WS 连接绑定的 ctx cancel，用于连接关闭/cancel 帧联动 loop；有活跃连接时非 nil
+	connected bool               // 当前是否有活跃 WS 连接——用于拒绝同一 session 的并发第二连接
+	idleTimer *time.Timer        // 无活跃连接期间的过期计时器；有活跃连接时为 nil（见 sessionIdleTTL）
 }
 
 // Gateway 承载 session 注册表和 HTTP/WS 路由。
@@ -58,6 +72,10 @@ type Gateway struct {
 
 	mu       sync.Mutex
 	sessions map[string]*Session
+
+	// idleTTL 是 sessionIdleTTL 的实例级副本，测试用小值覆盖以避免真实
+	// 等待 30 分钟；生产路径始终使用 New 设置的 sessionIdleTTL 默认值。
+	idleTTL time.Duration
 }
 
 // New 构造一个 Gateway。newLoop 在每次 POST /api/sessions 时调用一次，
@@ -66,7 +84,32 @@ func New(newLoop LoopFactory) *Gateway {
 	return &Gateway{
 		newLoop:  newLoop,
 		sessions: make(map[string]*Session),
+		idleTTL:  sessionIdleTTL,
 	}
+}
+
+// deleteSession 从注册表移除一个 session，供空闲 TTL 到期和显式 DELETE
+// 请求共用。删除前不需要额外清理 loop 内部状态——LoopRunner/memAgentSession
+// 都是纯内存对象，随 map 里最后一个引用消失被 GC 回收，没有外部资源
+// （文件描述符、goroutine）需要显式释放：loop.Run 只在连接存续期间的
+// goroutine 里跑，连接已经关闭意味着相关 goroutine 早已退出（serveSession
+// 的 runWG.Wait() 保证这一点）。
+func (g *Gateway) deleteSession(id string) {
+	g.mu.Lock()
+	sess, ok := g.sessions[id]
+	if ok {
+		delete(g.sessions, id)
+	}
+	g.mu.Unlock()
+	if !ok {
+		return
+	}
+	sess.mu.Lock()
+	if sess.idleTimer != nil {
+		sess.idleTimer.Stop()
+		sess.idleTimer = nil
+	}
+	sess.mu.Unlock()
 }
 
 // Mux 构造注册好路由的 http.ServeMux，调用方（cmd/anymate-gateway/main.go）
@@ -86,17 +129,52 @@ func New(newLoop LoopFactory) *Gateway {
 //
 // 路径按 provider 分组在 /api/<provider>/... 下（2026-08-10 由 /v1/chat/completions
 // 迁移而来），为后续 /api/openai/responses、/api/anthropic/... 等兼容层预留空间。
-func (g *Gateway) Mux(staticDir string, chatHandler *Handler) *http.ServeMux {
+//
+// authToken 非空时，对 /api/ 下所有路由要求 "Authorization: Bearer
+// <authToken>"（缺失/不匹配返回 401）；GET / 静态资源不受影响（Web UI
+// 本身不需要认证，真正的攻击面是能创建 session/驱动 pi 子进程的 API）。
+// 传空字符串表示不启用认证——README 里"只绑 127.0.0.1"的默认部署形态下，
+// 本机其它进程原本就能连接，不强制认证不改变实际风险面；一旦通过反向代理
+// 对外暴露（见 claw-works-ops 的部署方式），必须设置 ANYMATE_API_TOKEN。
+//
+// 返回类型是 http.Handler（不是 *http.ServeMux）：启用认证时返回值是包了
+// 一层中间件的 requireBearerToken 结果，调用方（httptest.NewServer /
+// http.Server.Handler）本身就只需要 http.Handler 接口，不依赖具体类型。
+func (g *Gateway) Mux(staticDir string, chatHandler *Handler, authToken string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/sessions", g.handleCreateSession)
 	mux.HandleFunc("GET /api/sessions/{id}/stream", g.handleStream)
+	mux.HandleFunc("DELETE /api/sessions/{id}", g.handleDeleteSession)
 	if chatHandler != nil {
 		mux.HandleFunc("POST /api/openai/chat/completions", chatHandler.ChatCompletions)
 	}
 	if staticDir != "" {
 		mux.Handle("GET /", http.FileServer(http.Dir(staticDir)))
 	}
-	return mux
+	if authToken == "" {
+		return mux
+	}
+	return requireBearerToken(mux, authToken)
+}
+
+// requireBearerToken 包一层中间件：只拦截 /api/ 前缀的请求（静态 Web UI
+// 不受影响），要求 "Authorization: Bearer <token>" 完全匹配。用常量时间
+// 比较（crypto/subtle）避免时序侧信道泄露 token——即使部署形态是本机
+// 127.0.0.1，也不给这个廉价的加固打折扣。
+func requireBearerToken(next http.Handler, token string) http.Handler {
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got := []byte(r.Header.Get("Authorization"))
+		if len(got) != len(want) || subtle.ConstantTimeCompare(got, want) != 1 {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 type createSessionRequest struct {
@@ -131,6 +209,34 @@ func (g *Gateway) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(createSessionResponse{SessionID: id})
 }
 
+// handleDeleteSession 显式销毁一个 session：拒绝仍有活跃连接的 session
+// （客户端应该先断开连接，或者让服务端的空闲 TTL 自然回收），否则直接从
+// 注册表移除。这条 API 存在的意义是让客户端能在“确定不再需要这个 session”
+// 时立刻释放内存，不必等 sessionIdleTTL 到期——TTL 是兜底防线，不是唯一
+// 回收手段。
+func (g *Gateway) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+
+	g.mu.Lock()
+	sess, ok := g.sessions[id]
+	g.mu.Unlock()
+	if !ok {
+		http.Error(w, `{"error":"session not found"}`, http.StatusNotFound)
+		return
+	}
+
+	sess.mu.Lock()
+	connected := sess.connected
+	sess.mu.Unlock()
+	if connected {
+		http.Error(w, `{"error":"session has an active connection, disconnect first"}`, http.StatusConflict)
+		return
+	}
+
+	g.deleteSession(id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (g *Gateway) handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 
@@ -142,29 +248,79 @@ func (g *Gateway) handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 拒绝同一 session 的并发第二连接，而不是静默覆盖 sess.cancel（review
+	// 发现的问题：旧写法会丢失第一条连接的 cancel 引用，导致它在还没退出
+	// 时无法再被 cancel 帧/新连接联动关闭，造成 goroutine 泄漏/状态不一致）。
+	// 断线重连（旧连接已经通过 defer 把 connected 置回 false）仍然允许——
+	// 这里判断的是“当前有没有一条活跃连接”，不是“这个 session 有没有连接过”。
+	sess.mu.Lock()
+	if sess.connected {
+		sess.mu.Unlock()
+		http.Error(w, `{"error":"session already has an active connection"}`, http.StatusConflict)
+		return
+	}
+	sess.connected = true
+	if sess.idleTimer != nil {
+		sess.idleTimer.Stop()
+		sess.idleTimer = nil
+	}
+	sess.mu.Unlock()
+
 	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
-		// websocket.Accept 失败时已经自己写好了 HTTP 错误响应。
+		// websocket.Accept 失败时已经自己写好了 HTTP 错误响应。上面已经
+		// 把 connected 置 true 并停掉了 idleTimer（乐观地假设握手会成功）
+		// ——握手失败时必须对称地回退：connected 置回 false，并重新起一个
+		// idleTimer，否则这个 session 会永远不再被 TTL 清理（旧计时器已被
+		// Stop，这里不补上新的就再也没有人启动它）。
 		log.Printf("gateway: ws accept failed for session %s: %v", id, err)
+		sess.mu.Lock()
+		sess.connected = false
+		sess.idleTimer = time.AfterFunc(g.idleTTL, func() {
+			g.deleteSession(id)
+		})
+		sess.mu.Unlock()
 		return
 	}
 
 	// 连接生命周期的 ctx：连接关闭（对端断开/读写出错）或收到 cancel 帧都
 	// 通过它联动当前 loop.Run 的取消，不需要 loop 关心 WS 细节。
-	ctx, cancel := context.WithCancel(r.Context())
+	//
+	// cancel() 必须在“serveSession 的读循环检测到连接已经关闭”那一刻立即
+	// 调用，不能推迟到 serveSession 返回之后（比如只放在本函数末尾的
+	// defer 里）——serveSession 自己的 defer runWG.Wait() 会等所有
+	// user_message 触发的 loop.Run goroutine 退出才返回，而这些 goroutine
+	// 正是靠这个 ctx 被 cancel 才能感知“连接已断”并退出（典型场景：
+	// blockingEngine 卡在 SendMessage 里等 ctx.Done()）。如果 cancel 只在
+	// serveSession 返回后才执行，就会死锁：runWG.Wait() 等 goroutine 退出，
+	// goroutine 等 cancel()，cancel() 等 serveSession 返回——三者互相卡住。
+	// 用 sync.OnceFunc 包一层，保证 cancel 帧路径（serveSession 内部主动
+	// 调用）和读错误路径（下面 defer）无论谁先触发都只真正 cancel 一次，
+	// 避免 context 包本身对重复 cancel 调用的告警噪音（虽然重复调用本身
+	// 是安全的，OnceFunc 只是让调用点不需要关心这件事）。
+	ctx, cancelFn := context.WithCancel(r.Context())
+	cancel := sync.OnceFunc(cancelFn)
 	sess.mu.Lock()
 	sess.cancel = cancel
 	sess.mu.Unlock()
 
 	defer func() {
-		cancel()
+		cancel() // 兜底：serveSession 因为其它原因返回时确保 ctx 已取消
 		sess.mu.Lock()
 		sess.cancel = nil
+		sess.connected = false
+		// 连接刚断开，启动空闲 TTL：超时仍未见新连接（idleTimer 引用
+		// 未被下一次 handleStream 停掉）就从注册表删除，回收内存（review
+		// 发现的问题：session 曾永不清理）。用 AfterFunc 而不是在这里
+		// sleep——不能让这个 defer/handleStream 长期占用 goroutine。
+		sess.idleTimer = time.AfterFunc(g.idleTTL, func() {
+			g.deleteSession(id)
+		})
 		sess.mu.Unlock()
 		_ = conn.CloseNow()
 	}()
 
-	g.serveSession(ctx, conn, sess)
+	g.serveSession(ctx, cancel, conn, sess)
 }
 
 // serveSession 是连接处理主循环：解析每条 client 帧（user_message /
@@ -178,7 +334,11 @@ func (g *Gateway) handleStream(w http.ResponseWriter, r *http.Request) {
 // runWG 保证 serveSession 返回前等所有已发起的 Run goroutine 收尾（它们都
 // 绑定同一个连接 ctx，ctx 一旦被取消/连接关闭就会尽快返回），避免 goroutine
 // 泄漏或在连接已关闭后仍尝试写帧。
-func (g *Gateway) serveSession(ctx context.Context, conn *websocket.Conn, sess *Session) {
+//
+// cancel 参数：读循环一旦检测到连接已经关闭（读错误/EOF），必须立即调用
+// cancel() 再返回，不能留给调用方在 serveSession 返回之后才做——否则会
+// 死锁，见 handleStream 里 ctx/cancel 构造处的详细说明。
+func (g *Gateway) serveSession(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, sess *Session) {
 	sc := newSafeConn(conn)
 
 	if binder, ok := sess.loop.(connBinder); ok {
@@ -192,6 +352,7 @@ func (g *Gateway) serveSession(ctx context.Context, conn *websocket.Conn, sess *
 	for {
 		_, data, err := conn.Read(ctx)
 		if err != nil {
+			cancel() // 见函数文档：必须在这里立即 cancel，不能推迟
 			if errors.Is(err, context.Canceled) {
 				return
 			}

@@ -65,6 +65,18 @@ docs/             # 设计文档
 - **OpenAI Chat Completions 兼容层**（`/api/openai/chat/completions`）：走 pi engine，
   支持流式/非流式响应和 `tool_calls`。已知限制：pi CLI 目前无法"声明工具但
   不执行"，client 自定义 tools 暂时无法透传，计划在后续版本解决。
+- **Gateway session 生命周期加固**：空闲 30 分钟自动回收（`DELETE
+  /api/sessions/{id}` 可显式提前销毁）；同一 session 拒绝并发第二条 WS
+  连接（断线重连仍然允许）；`/api/` 路由支持可选 Bearer token 认证
+  （`ANYMATE_API_TOKEN`，未设置时不启用）；进程收到 SIGINT/SIGTERM 走
+  graceful shutdown。
+
+## 已知限制
+
+- pi 引擎当前只把最后一条 user 消息传给 `pi --no-session`，`agentloop.Loop`
+  维护的多轮历史（含工具调用结果）对 pi 不可见，每次是"失忆"的单轮对话。
+- client 自定义工具声明（`register_tools` 帧）不会传给 pi 引擎，client-side
+  工具分发链路尚未打通（`tool_result` 帧目前直接返回 error）。
 
 ## 状态
 
