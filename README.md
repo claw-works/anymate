@@ -62,7 +62,7 @@ docs/             # 设计文档
 
 ## 已实现
 
-- **OpenAI Chat Completions 兼容层**（`/v1/chat/completions`）：走 pi engine，
+- **OpenAI Chat Completions 兼容层**（`/api/openai/chat/completions`）：走 pi engine，
   支持流式/非流式响应和 `tool_calls`。已知限制：pi CLI 目前无法"声明工具但
   不执行"，client 自定义 tools 暂时无法透传，计划在后续版本解决。
 
